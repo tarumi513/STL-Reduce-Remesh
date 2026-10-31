@@ -2,8 +2,10 @@ import os
 import io
 import time
 import math
+import base64
 import numpy as np
 import streamlit as st
+import streamlit.components.v1 as components
 import trimesh
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -107,103 +109,674 @@ def estimate_stl_size_bytes(face_count: int) -> float:
     """バイナリSTLの予想ファイルサイズを計算 (ヘッダー80B + 面数4B + 各面50B)"""
     return 80 + 4 + (face_count * 50)
 
-def create_3d_mesh_fig(
-    mesh: trimesh.Trimesh, 
-    title: str, 
-    color: str = "#3B82F6", 
-    show_wireframe: bool = False,
-    zoom_scale: float = 1.0,
-    bounds_info: dict = None
+def render_threejs_viewer(
+    mesh_orig: trimesh.Trimesh,
+    label_orig: str = "元メッシュ",
+    mesh_remesh: trimesh.Trimesh = None,
+    label_remesh: str = "QEMリメッシュ後",
+    height: int = 590
 ):
-    """TrimeshオブジェクトからPlotly 3Dメッシュ図を作成 (同一拡大率対応)"""
-    vertices = mesh.vertices
-    faces = mesh.faces
+    """Three.js (WebGL) による50〜200/mm²最適化レンジ対応 2画面リアルタイム同期3D比較ビューアー"""
+    orig_stl_bytes = get_mesh_stl_bytes(mesh_orig)
+    orig_b64 = base64.b64encode(orig_stl_bytes).decode('ascii')
     
-    x, y, z = vertices[:, 0], vertices[:, 1], vertices[:, 2]
-    i, j, k = faces[:, 0], faces[:, 1], faces[:, 2]
+    is_dual = mesh_remesh is not None
+    remesh_b64 = ""
+    if is_dual:
+        remesh_stl_bytes = get_mesh_stl_bytes(mesh_remesh)
+        remesh_b64 = base64.b64encode(remesh_stl_bytes).decode('ascii')
     
-    fig = go.Figure()
-    
-    # メッシュ表面
-    mesh_trace = go.Mesh3d(
-        x=x, y=y, z=z,
-        i=i, j=j, k=k,
-        color=color,
-        opacity=0.9,
-        flatshading=True,
-        lighting=dict(
-            ambient=0.4,
-            diffuse=0.8,
-            fresnel=0.2,
-            specular=0.5,
-            roughness=0.5
-        ),
-        lightposition=dict(x=100, y=200, z=150),
-        name="Mesh Surface"
-    )
-    fig.add_trace(mesh_trace)
-    
-    # ワイヤーフレーム表示（面数が多すぎる場合は間引き）
-    if show_wireframe and len(faces) <= 50000:
-        wireframe_x = []
-        wireframe_y = []
-        wireframe_z = []
-        
-        # エッジの描画
-        edges = mesh.edges_unique
-        if len(edges) > 15000:
-            step = len(edges) // 15000
-            edges = edges[::step]
+    dual_js_flag = "true" if is_dual else "false"
+
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <style>
+            * {{
+                box-sizing: border-box;
+                margin: 0;
+                padding: 0;
+                user-select: none;
+            }}
+            body {{
+                background-color: transparent;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                color: #F8FAFC;
+                overflow: hidden;
+            }}
+            .viewer-card {{
+                background: linear-gradient(135deg, rgba(15, 23, 42, 0.96), rgba(30, 41, 59, 0.92));
+                border: 1px solid rgba(59, 130, 246, 0.35);
+                border-radius: 12px;
+                overflow: hidden;
+                box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+            }}
+            .toolbar {{
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                justify-content: space-between;
+                padding: 8px 14px;
+                background: rgba(15, 23, 42, 0.92);
+                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+                gap: 8px;
+            }}
+            .tool-group {{
+                display: flex;
+                align-items: center;
+                gap: 5px;
+            }}
+            .tool-label {{
+                font-size: 0.72rem;
+                font-weight: 700;
+                color: #94A3B8;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                margin-right: 2px;
+            }}
+            .btn {{
+                background: rgba(51, 65, 85, 0.75);
+                border: 1px solid rgba(148, 163, 184, 0.25);
+                color: #E2E8F0;
+                padding: 4px 9px;
+                border-radius: 6px;
+                font-size: 0.78rem;
+                font-weight: 500;
+                cursor: pointer;
+                transition: all 0.15s ease;
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+            }}
+            .btn:hover {{
+                background: rgba(71, 85, 105, 0.95);
+                border-color: rgba(96, 165, 250, 0.5);
+                color: #FFFFFF;
+            }}
+            .btn.active {{
+                background: #2563EB;
+                border-color: #60A5FA;
+                color: #FFFFFF;
+                box-shadow: 0 0 10px rgba(37, 99, 235, 0.4);
+            }}
+            .btn-scale.active {{
+                background: #0284C7;
+                border-color: #38BDF8;
+                box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+            }}
+            .btn-sync.active {{
+                background: #059669;
+                border-color: #34D399;
+                box-shadow: 0 0 10px rgba(5, 150, 105, 0.4);
+            }}
+            .viewport-container {{
+                display: grid;
+                grid-template-columns: {"1fr 1fr" if is_dual else "1fr"};
+                height: {height - 95}px;
+                position: relative;
+                background: radial-gradient(circle at center, #1E293B 0%, #0F172A 100%);
+            }}
+            .viewport-pane {{
+                position: relative;
+                width: 100%;
+                height: 100%;
+                overflow: hidden;
+            }}
+            {"#pane-left { border-right: 1px solid rgba(255, 255, 255, 0.12); }" if is_dual else ""}
+            .pane-header {{
+                position: absolute;
+                top: 10px;
+                left: 12px;
+                right: 12px;
+                z-index: 10;
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                pointer-events: none;
+            }}
+            .pane-badge {{
+                background: rgba(15, 23, 42, 0.88);
+                backdrop-filter: blur(8px);
+                border: 1px solid rgba(255, 255, 255, 0.15);
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 0.78rem;
+                font-weight: 600;
+                color: #F8FAFC;
+                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+            }}
+            .badge-orig {{
+                border-left: 3px solid #3B82F6;
+            }}
+            .badge-remesh {{
+                border-left: 3px solid #10B981;
+            }}
+            .scale-bar-box {{
+                position: absolute;
+                bottom: 10px;
+                right: 12px;
+                background: rgba(15, 23, 42, 0.85);
+                backdrop-filter: blur(6px);
+                border: 1px solid rgba(255, 255, 255, 0.15);
+                border-radius: 6px;
+                padding: 4px 10px;
+                pointer-events: none;
+                z-index: 10;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+            }}
+            .scale-bar-line {{
+                height: 3px;
+                background: #38BDF8;
+                border-left: 2px solid #FFFFFF;
+                border-right: 2px solid #FFFFFF;
+                margin-bottom: 2px;
+                transition: width 0.1s ease;
+            }}
+            .scale-bar-label {{
+                font-size: 0.7rem;
+                font-weight: 700;
+                color: #E2E8F0;
+                letter-spacing: 0.05em;
+            }}
+            canvas {{
+                width: 100% !important;
+                height: 100% !important;
+                display: block;
+                outline: none;
+            }}
+            .footer-tip {{
+                padding: 5px 14px;
+                background: rgba(15, 23, 42, 0.95);
+                border-top: 1px solid rgba(255, 255, 255, 0.06);
+                font-size: 0.75rem;
+                color: #94A3B8;
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+            }}
+            .loader-overlay {{
+                position: absolute;
+                inset: 0;
+                background: rgba(15, 23, 42, 0.9);
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                z-index: 50;
+                transition: opacity 0.25s ease;
+            }}
+            .spinner {{
+                width: 32px;
+                height: 32px;
+                border: 3px solid rgba(59, 130, 246, 0.2);
+                border-top-color: #3B82F6;
+                border-radius: 50%;
+                animation: spin 0.8s linear infinite;
+                margin-bottom: 8px;
+            }}
+            @keyframes spin {{
+                to {{ transform: rotate(360deg); }}
+            }}
+        </style>
+        <!-- Three.js + OrbitControls + STLLoader (CDN) -->
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/STLLoader.js"></script>
+    </head>
+    <body>
+        <div class="viewer-card">
+            <div class="toolbar">
+                <div class="tool-group">
+                    <span class="tool-label">表示形式</span>
+                    <button class="btn active" id="btn-mode-hybrid" onclick="setDisplayMode('hybrid')">🔷 メッシュ線＋面</button>
+                    <button class="btn" id="btn-mode-surface" onclick="setDisplayMode('surface')">🧊 面のみ</button>
+                    <button class="btn" id="btn-mode-wire" onclick="setDisplayMode('wire')">🕸️ 線のみ</button>
+                </div>
+                <div class="tool-group">
+                    <span class="tool-label">視点倍率</span>
+                    <button class="btn btn-scale active" id="btn-scale-detail" onclick="setViewScale('detail')">🔍 粗さ比較 (50〜200/mm²最適)</button>
+                    <button class="btn btn-scale" id="btn-scale-mid" onclick="setViewScale('mid')">🔎 中域</button>
+                    <button class="btn btn-scale" id="btn-scale-all" onclick="setViewScale('all')">🌐 全体</button>
+                </div>
+                <div class="tool-group">
+                    {"<button class='btn btn-sync active' id='btn-sync' onclick='toggleSync()'>🔄 左右連動: ON</button>" if is_dual else ""}
+                    <button class="btn" id="btn-flat" onclick="toggleFlatShading()">💡 陰影: ファセット</button>
+                </div>
+                <div class="tool-group">
+                    <span class="tool-label">向き</span>
+                    <button class="btn" onclick="setPresetView('iso')">斜視</button>
+                    <button class="btn" onclick="setPresetView('front')">正面</button>
+                    <button class="btn" onclick="setPresetView('top')">上面</button>
+                </div>
+            </div>
             
-        for edge in edges:
-            p1, p2 = vertices[edge[0]], vertices[edge[1]]
-            wireframe_x.extend([p1[0], p2[0], None])
-            wireframe_y.extend([p1[1], p2[1], None])
-            wireframe_z.extend([p1[2], p2[2], None])
+            <div class="viewport-container">
+                <div id="loader" class="loader-overlay">
+                    <div class="spinner"></div>
+                    <div style="font-size: 0.85rem; color: #94A3B8;">WebGL GPU 展開中...</div>
+                </div>
+                
+                <!-- 左ペイン: 元メッシュ -->
+                <div class="viewport-pane" id="pane-left">
+                    <div class="pane-header">
+                        <div class="pane-badge badge-orig">{label_orig}</div>
+                    </div>
+                    <canvas id="canvas-left"></canvas>
+                    <div class="scale-bar-box" id="scale-box-left">
+                        <div class="scale-bar-line" id="scale-line-left" style="width: 60px;"></div>
+                        <div class="scale-bar-label" id="scale-label-left">1 mm</div>
+                    </div>
+                </div>
+                
+                <!-- 右ペイン: リメッシュ後 (デュアル表示時のみ) -->
+                {"<div class='viewport-pane' id='pane-right'><div class='pane-header'><div class='pane-badge badge-remesh'>" + label_remesh + "</div></div><canvas id='canvas-right'></canvas><div class='scale-bar-box' id='scale-box-right'><div class='scale-bar-line' id='scale-line-right' style='width: 60px;'></div><div class='scale-bar-label' id='scale-label-right'>1 mm</div></div></div>" if is_dual else ""}
+            </div>
             
-        wire_trace = go.Scatter3d(
-            x=wireframe_x, y=wireframe_y, z=wireframe_z,
-            mode='lines',
-            line=dict(color='rgba(255, 255, 255, 0.3)', width=1),
-            name="Wireframe",
-            hoverinfo='none'
-        )
-        fig.add_trace(wire_trace)
+            <div class="footer-tip">
+                <span>🖱️ <b>左ドラッグ</b>: 回転 ｜ <b>右ドラッグ</b>: 平行移動 ｜ <b>ホイール</b>: ズーム{" (左右リアルタイム連動)" if is_dual else ""}</span>
+                <span style="color: #38BDF8;">📏 右下に実寸スケールバー表示中 (50〜200/mm² 最適レンジ表示)</span>
+            </div>
+        </div>
 
-    # カメラとバウンディング設定 (同一拡大率の実現)
-    scene_dict = dict(
-        xaxis=dict(visible=False, backgroundcolor="rgba(0,0,0,0)"),
-        yaxis=dict(visible=False, backgroundcolor="rgba(0,0,0,0)"),
-        zaxis=dict(visible=False, backgroundcolor="rgba(0,0,0,0)"),
-        aspectmode='cube'
-    )
+        <script>
+            const isDual = {dual_js_flag};
+            const origB64 = "{orig_b64}";
+            const remeshB64 = "{remesh_b64}";
 
-    if bounds_info:
-        cx, cy, cz = bounds_info['center']
-        max_extent = bounds_info['max_extent']
-        # 拡大率 zoom_scale に基づき表示範囲を計算
-        span = (max_extent * 0.6) / max(0.1, zoom_scale)
-        scene_dict['xaxis']['range'] = [cx - span, cx + span]
-        scene_dict['yaxis']['range'] = [cy - span, cy + span]
-        scene_dict['zaxis']['range'] = [cz - span, cz + span]
+            function base64ToArrayBuffer(base64) {{
+                const binary_string = window.atob(base64);
+                const len = binary_string.length;
+                const bytes = new Uint8Array(len);
+                for (let i = 0; i < len; i++) {{
+                    bytes[i] = binary_string.charCodeAt(i);
+                }}
+                return bytes.buffer;
+            }}
 
-    # カメラ視点 (ズーム制御)
-    eye_distance = 1.6 / max(0.1, zoom_scale)
-    camera_dict = dict(
-        eye=dict(x=eye_distance, y=eye_distance, z=eye_distance)
-    )
+            let sceneL, sceneR, cameraL, cameraR, rendererL, rendererR, controlsL, controlsR;
+            let meshL, meshR, wireL, wireR;
+            let matL, matR, wireMatL, wireMatR;
+            let isSyncing = isDual;
+            let isFlatShading = true;
+            let activeDragSide = null;
+            let currentScaleMode = 'detail';
+            let currentAngle = 'iso';
 
-    fig.update_layout(
-        title=dict(text=title, x=0.5, font=dict(size=16, color="#F8FAFC")),
-        scene=scene_dict,
-        scene_camera=camera_dict,
-        margin=dict(l=0, r=0, b=0, t=40),
-        paper_bgcolor='rgba(0,0,0,0)',
-        plot_bgcolor='rgba(0,0,0,0)',
-        showlegend=False,
-        height=480
-    )
-    return fig
+            // モデル寸法関連
+            let modelRadius = 30;
+            let surfaceCenter = new THREE.Vector3(0, 0, 0);
+            let detailDistance = 8.0;
+            let midDistance = 30.0;
+            let overviewDistance = 80.0;
+
+            function init() {{
+                const paneL = document.getElementById('pane-left');
+                const canvasL = document.getElementById('canvas-left');
+                const wL = paneL.clientWidth || 400;
+                const hL = paneL.clientHeight || 450;
+
+                // 1. Scene
+                sceneL = new THREE.Scene();
+                if (isDual) sceneR = new THREE.Scene();
+
+                // 2. Camera (Nearを0.05にして極至近距離でもクリッピングしない)
+                const aspect = wL / hL;
+                cameraL = new THREE.PerspectiveCamera(45, aspect, 0.05, 5000);
+                if (isDual) cameraR = new THREE.PerspectiveCamera(45, aspect, 0.05, 5000);
+
+                // 3. Renderer
+                rendererL = new THREE.WebGLRenderer({{ canvas: canvasL, antialias: true, alpha: true, powerPreference: "high-performance" }});
+                rendererL.setSize(wL, hL);
+                rendererL.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+                if (isDual) {{
+                    const paneR = document.getElementById('pane-right');
+                    const canvasR = document.getElementById('canvas-right');
+                    rendererR = new THREE.WebGLRenderer({{ canvas: canvasR, antialias: true, alpha: true, powerPreference: "high-performance" }});
+                    rendererR.setSize(paneR.clientWidth || 400, paneR.clientHeight || 450);
+                    rendererR.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+                }}
+
+                // 4. Lights
+                function addLights(scene) {{
+                    const ambient = new THREE.AmbientLight(0xffffff, 0.65);
+                    scene.add(ambient);
+                    
+                    const dir1 = new THREE.DirectionalLight(0xffffff, 0.85);
+                    dir1.position.set(1.5, 2, 2).normalize();
+                    scene.add(dir1);
+                    
+                    const dir2 = new THREE.DirectionalLight(0x90cdf4, 0.35);
+                    dir2.position.set(-1.5, -1, -1).normalize();
+                    scene.add(dir2);
+                }}
+                addLights(sceneL);
+                if (isDual) addLights(sceneR);
+
+                // 5. Orbit Controls
+                controlsL = new THREE.OrbitControls(cameraL, canvasL);
+                controlsL.enableDamping = true;
+                controlsL.dampingFactor = 0.08;
+
+                if (isDual) {{
+                    const canvasR = document.getElementById('canvas-right');
+                    controlsR = new THREE.OrbitControls(cameraR, canvasR);
+                    controlsR.enableDamping = true;
+                    controlsR.dampingFactor = 0.08;
+
+                    canvasL.addEventListener('pointerdown', () => {{ activeDragSide = 'L'; }});
+                    canvasR.addEventListener('pointerdown', () => {{ activeDragSide = 'R'; }});
+                    window.addEventListener('pointerup', () => {{ activeDragSide = null; }});
+                }}
+
+                // 6. STL Load & Geometry
+                const loader = new THREE.STLLoader();
+                const geomL = loader.parse(base64ToArrayBuffer(origB64));
+                geomL.computeVertexNormals();
+                geomL.center();
+                geomL.computeBoundingBox();
+                geomL.computeBoundingSphere();
+
+                const box = geomL.boundingBox;
+                modelRadius = geomL.boundingSphere.radius || 30;
+                
+                // 50〜200 facets/mm² の三角形 (一辺 0.1〜0.2mm) が
+                // 画面上で 1つあたり 12〜25px で最も鮮明に比較できる視野を計算:
+                // 画面垂直高さに実寸 約 5〜8mm が入る距離 D ≈ 6〜10mm
+                detailDistance = Math.max(3.5, Math.min(12.0, modelRadius * 0.35));
+                midDistance = Math.max(12.0, modelRadius * 0.9);
+                overviewDistance = modelRadius * 2.3;
+
+                // 表面上の注目点 (前面側の表面)
+                surfaceCenter = new THREE.Vector3(0, 0, box.max.z * 0.8);
+
+                // Materials
+                matL = new THREE.MeshStandardMaterial({{
+                    color: 0x3B82F6,
+                    roughness: 0.4,
+                    metalness: 0.12,
+                    flatShading: true,
+                    polygonOffset: true,
+                    polygonOffsetFactor: 1,
+                    polygonOffsetUnits: 1
+                }});
+                meshL = new THREE.Mesh(geomL, matL);
+                sceneL.add(meshL);
+
+                // Wireframe L
+                const wireGeomL = new THREE.WireframeGeometry(geomL);
+                wireMatL = new THREE.LineBasicMaterial({{ color: 0xFFFFFF, transparent: true, opacity: 0.32 }});
+                wireL = new THREE.LineSegments(wireGeomL, wireMatL);
+                meshL.add(wireL);
+
+                // Dual Remeshed Setup
+                if (isDual) {{
+                    const geomR = loader.parse(base64ToArrayBuffer(remeshB64));
+                    geomR.computeVertexNormals();
+                    geomR.center();
+
+                    matR = new THREE.MeshStandardMaterial({{
+                        color: 0x10B981,
+                        roughness: 0.4,
+                        metalness: 0.12,
+                        flatShading: true,
+                        polygonOffset: true,
+                        polygonOffsetFactor: 1,
+                        polygonOffsetUnits: 1
+                    }});
+                    meshR = new THREE.Mesh(geomR, matR);
+                    sceneR.add(meshR);
+
+                    const wireGeomR = new THREE.WireframeGeometry(geomR);
+                    wireMatR = new THREE.LineBasicMaterial({{ color: 0xFFFFFF, transparent: true, opacity: 0.38 }});
+                    wireR = new THREE.LineSegments(wireGeomR, wireMatR);
+                    meshR.add(wireR);
+                }}
+
+                // 【標準表示】50〜200 facets/mm² の粗さ比較に最適化されたクローズアップ視点をセット！
+                setViewScale('detail');
+
+                // ローダー非表示
+                const loaderEl = document.getElementById('loader');
+                if (loaderEl) {{
+                    loaderEl.style.opacity = '0';
+                    setTimeout(() => {{ loaderEl.style.display = 'none'; }}, 250);
+                }}
+
+                window.addEventListener('resize', onWindowResize);
+                animate();
+            }}
+
+            function applyCameraPositions(pos, target) {{
+                cameraL.position.copy(pos);
+                cameraL.lookAt(target);
+                controlsL.target.copy(target);
+                controlsL.update();
+
+                if (isDual && cameraR) {{
+                    cameraR.position.copy(pos);
+                    cameraR.lookAt(target);
+                    controlsR.target.copy(target);
+                    controlsR.update();
+                }}
+                updateScaleBar();
+            }}
+
+            function setViewScale(mode) {{
+                currentScaleMode = mode;
+                document.querySelectorAll('.btn-scale').forEach(b => b.classList.remove('active'));
+
+                let dist = detailDistance;
+                let target = surfaceCenter.clone();
+
+                if (mode === 'detail') {{
+                    // 50〜200/mm² 粗さ比較最適レンジ (標準)
+                    const btn = document.getElementById('btn-scale-detail');
+                    if (btn) btn.classList.add('active');
+                    dist = detailDistance;
+                    target = surfaceCenter.clone();
+                }} else if (mode === 'mid') {{
+                    const btn = document.getElementById('btn-scale-mid');
+                    if (btn) btn.classList.add('active');
+                    dist = midDistance;
+                    target = new THREE.Vector3(0, 0, 0);
+                }} else if (mode === 'all') {{
+                    const btn = document.getElementById('btn-scale-all');
+                    if (btn) btn.classList.add('active');
+                    dist = overviewDistance;
+                    target = new THREE.Vector3(0, 0, 0);
+                }}
+
+                let pos = new THREE.Vector3();
+                if (currentAngle === 'iso') {{
+                    pos.set(target.x + dist * 0.65, target.y + dist * 0.55, target.z + dist * 0.75);
+                }} else if (currentAngle === 'front') {{
+                    pos.set(target.x, target.y, target.z + dist * 1.1);
+                }} else if (currentAngle === 'top') {{
+                    pos.set(target.x, target.y + dist * 1.1, target.z + 0.001);
+                }}
+                applyCameraPositions(pos, target);
+            }}
+
+            function setPresetView(angle) {{
+                currentAngle = angle;
+                setViewScale(currentScaleMode);
+            }}
+
+            function syncFromL() {{
+                if (!isDual || !cameraR) return;
+                cameraR.position.copy(cameraL.position);
+                cameraR.quaternion.copy(cameraL.quaternion);
+                cameraR.zoom = cameraL.zoom;
+                cameraR.updateProjectionMatrix();
+                controlsR.target.copy(controlsL.target);
+            }}
+
+            function syncFromR() {{
+                if (!isDual || !cameraL) return;
+                cameraL.position.copy(cameraR.position);
+                cameraL.quaternion.copy(cameraR.quaternion);
+                cameraL.zoom = cameraR.zoom;
+                cameraL.updateProjectionMatrix();
+                controlsL.target.copy(controlsR.target);
+            }}
+
+            function updateScaleBar() {{
+                if (!cameraL || !controlsL || !rendererL) return;
+                
+                // カメラからターゲットへの距離
+                const dist = cameraL.position.distanceTo(controlsL.target);
+                const h = rendererL.domElement.clientHeight || 450;
+                const fovRad = (cameraL.fov * Math.PI) / 180;
+                
+                // 画面全体の垂直実寸高さ (mm)
+                const visibleHeightMm = 2 * dist * Math.tan(fovRad / 2);
+                if (visibleHeightMm <= 0) return;
+                
+                // 1mmあたりのピクセル数
+                const pxPerMm = h / visibleHeightMm;
+                
+                // 適切なスケール値の決定 (0.5mm, 1mm, 2mm, 5mm, 10mm, 20mm)
+                let scaleValMm = 1;
+                if (pxPerMm > 120) scaleValMm = 0.5;
+                else if (pxPerMm > 35) scaleValMm = 1;
+                else if (pxPerMm > 18) scaleValMm = 2;
+                else if (pxPerMm > 8) scaleValMm = 5;
+                else if (pxPerMm > 3) scaleValMm = 10;
+                else scaleValMm = 20;
+
+                const barWidthPx = Math.max(12, Math.min(180, pxPerMm * scaleValMm));
+                
+                const lineL = document.getElementById('scale-line-left');
+                const labelL = document.getElementById('scale-label-left');
+                if (lineL && labelL) {{
+                    lineL.style.width = barWidthPx.toFixed(1) + 'px';
+                    labelL.textContent = scaleValMm + ' mm';
+                }}
+
+                if (isDual) {{
+                    const lineR = document.getElementById('scale-line-right');
+                    const labelR = document.getElementById('scale-label-right');
+                    if (lineR && labelR) {{
+                        lineR.style.width = barWidthPx.toFixed(1) + 'px';
+                        labelR.textContent = scaleValMm + ' mm';
+                    }}
+                }}
+            }}
+
+            function setDisplayMode(mode) {{
+                document.getElementById('btn-mode-hybrid').classList.remove('active');
+                document.getElementById('btn-mode-surface').classList.remove('active');
+                document.getElementById('btn-mode-wire').classList.remove('active');
+
+                if (mode === 'hybrid') {{
+                    document.getElementById('btn-mode-hybrid').classList.add('active');
+                    matL.visible = true; wireMatL.visible = true; wireMatL.opacity = 0.32;
+                    if (isDual) {{ matR.visible = true; wireMatR.visible = true; wireMatR.opacity = 0.38; }}
+                }} else if (mode === 'surface') {{
+                    document.getElementById('btn-mode-surface').classList.add('active');
+                    matL.visible = true; wireMatL.visible = false;
+                    if (isDual) {{ matR.visible = true; wireMatR.visible = false; }}
+                }} else if (mode === 'wire') {{
+                    document.getElementById('btn-mode-wire').classList.add('active');
+                    matL.visible = false; wireMatL.visible = true; wireMatL.opacity = 0.88;
+                    if (isDual) {{ matR.visible = false; wireMatR.visible = true; wireMatR.opacity = 0.88; }}
+                }}
+            }}
+
+            function toggleSync() {{
+                if (!isDual) return;
+                isSyncing = !isSyncing;
+                const btn = document.getElementById('btn-sync');
+                if (isSyncing) {{
+                    btn.classList.add('active');
+                    btn.innerHTML = '🔄 左右連動: ON';
+                    syncFromL();
+                }} else {{
+                    btn.classList.remove('active');
+                    btn.innerHTML = '🔓 個別操作: OFF';
+                }}
+            }}
+
+            function toggleFlatShading() {{
+                isFlatShading = !isFlatShading;
+                matL.flatShading = isFlatShading;
+                matL.needsUpdate = true;
+                if (isDual) {{
+                    matR.flatShading = isFlatShading;
+                    matR.needsUpdate = true;
+                }}
+                const btn = document.getElementById('btn-flat');
+                btn.innerHTML = isFlatShading ? '💡 陰影: ファセット' : '✨ 陰影: スムース';
+            }}
+
+            function onWindowResize() {{
+                const paneL = document.getElementById('pane-left');
+                if (!paneL) return;
+                const wL = paneL.clientWidth;
+                const hL = paneL.clientHeight;
+                
+                cameraL.aspect = wL / hL;
+                cameraL.updateProjectionMatrix();
+                rendererL.setSize(wL, hL);
+
+                if (isDual) {{
+                    const paneR = document.getElementById('pane-right');
+                    cameraR.aspect = paneR.clientWidth / paneR.clientHeight;
+                    cameraR.updateProjectionMatrix();
+                    rendererR.setSize(paneR.clientWidth, paneR.clientHeight);
+                }}
+                updateScaleBar();
+            }}
+
+            function animate() {{
+                requestAnimationFrame(animate);
+
+                controlsL.update();
+                if (isDual) {{
+                    controlsR.update();
+                    if (isSyncing) {{
+                        if (activeDragSide === 'L') {{
+                            syncFromL();
+                        }} else if (activeDragSide === 'R') {{
+                            syncFromR();
+                        }}
+                    }}
+                }}
+
+                updateScaleBar();
+
+                rendererL.render(sceneL, cameraL);
+                if (isDual) rendererR.render(sceneR, cameraR);
+            }}
+
+            window.onload = () => {{
+                if (typeof THREE !== 'undefined' && typeof THREE.STLLoader !== 'undefined') {{
+                    init();
+                }} else {{
+                    let retries = 0;
+                    const timer = setInterval(() => {{
+                        retries++;
+                        if (typeof THREE !== 'undefined' && typeof THREE.STLLoader !== 'undefined') {{
+                            clearInterval(timer);
+                            init();
+                        }} else if (retries > 30) {{
+                            clearInterval(timer);
+                            document.getElementById('loader').innerHTML = '<div style="color:#F87171;padding:20px;text-align:center;">Three.js の読み込みに失敗しました。</div>';
+                        }}
+                    }}, 100);
+                }}
+            }};
+        </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=height)
 
 def generate_sample_stl(mesh_type: str = "high_res_sphere") -> tuple[trimesh.Trimesh, str]:
     """動作確認用のサンプル高密度STLメッシュを作成"""
@@ -219,6 +792,51 @@ def generate_sample_stl(mesh_type: str = "high_res_sphere") -> tuple[trimesh.Tri
         mesh = trimesh.creation.icosphere(subdivisions=4, radius=20.0)
         filename = "sample_mesh.stl"
     return mesh, filename
+
+def render_qem_explanation():
+    """QEM (Quadric Error Metrics) アルゴリズムの技術解説と参考サイトリンクを表示"""
+    with st.expander("📖 QEM (Quadric Error Metrics: 二次誤差指標) アルゴリズムの詳細解説 & 参考リンク", expanded=False):
+        st.markdown("""
+        #### 💡 QEM アルゴリズムとは？
+        **QEM（Quadric Error Metrics：二次誤差指標）** は、1997年にカーネギーメロン大学の Michael Garland 氏と Paul S. Heckbert 氏によって発表された、3Dメッシュ削減（デシメーション）のデファクトスタンダード手法です。
+        
+        Blender、MeshLab、Unreal Engine、CADソフトウェアなどのメッシュ簡略化（LOD生成）機能の基盤としても世界中で広く採用されています。
+        
+        ---
+        
+        #### ⚙️ なぜ「形状を崩さずに」高速軽量化できるのか？
+        1. **辺の縮約 (Edge Collapse)**:
+           メッシュの辺（エッジ）の両端にある2頂点を1点に統合することで、その辺を共有していた三角ポリゴンを自然に削減します。
+        2. **二次誤差（Quadric Error）による幾何学的評価**:
+           「どの辺をどの位置に縮約すれば、元の形状からのズレ（幾何誤差）が最も小さいか」を評価します。
+           各頂点から隣接面への**距離の2乗和**を対称行列（$Q$ 行列）として保持し、行列の単純な加算だけで統合後の誤差と最適頂点座標を一瞬で算出できます。
+        3. **特徴稜線・角の自動保護**:
+           平坦な部分や緩やかな曲面は誤差が小さいため大胆に削減され、逆に急激に角度が変わるエッジやコーナー（角）は「誤差が大きい」と判定されて優先的に残されます。
+        
+        ---
+        
+        #### 🔗 詳細を知りたい方のための解説サイト & 論文リンク
+        """)
+        
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown("""
+            **📄 原著論文 (SIGGRAPH 1997)**  
+            [Surface Simplification Using Quadric Error Metrics](https://www.cs.cmu.edu/~./garland/quadrics/quadrics.html)  
+            カーネギーメロン大学の公式ページ。論文PDF（[PDF直リンク](https://www.cs.cmu.edu/~./garland/Papers/quadrics.pdf)）や初期のQSlim実装が公開されています。
+            """)
+        with c2:
+            st.markdown("""
+            **🌐 Wikipedia (技術概要・数式)**  
+            [Quadric error metric - Wikipedia](https://en.wikipedia.org/wiki/Quadric_error_metric)  
+            二次形式による誤差計算式や、優先度付きキュー（Priority Queue）を用いた greedy アルゴリズムの手順が体系的にまとめられています。
+            """)
+        with c3:
+            st.markdown("""
+            **💻 使用ライブラリ (GitHub)**  
+            [pyvista / fast-simplification](https://github.com/pyvista/fast-simplification)  
+            本アプリ内部で C++ 高速実装を Python から呼び出しているオープンソースライブラリです。数万〜数十万面のメッシュを数秒で処理します。
+            """)
 
 # -----------------------------------------------------------------------------
 # セッション状態の初期化
@@ -319,14 +937,32 @@ with st.sidebar:
             st.session_state.remeshed_bytes = None
 
     st.markdown("---")
-    st.header("⚙️ 3D表示オプション")
-    show_wireframe = st.checkbox("ワイヤーフレームを表示", value=False)
+    st.header("⚡ 3D表示エンジン")
+    st.markdown("""
+    <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; padding: 10px; font-size: 0.85rem;">
+        <b style="color: #34D399;">WebGL GPU 加速有効</b><br>
+        <span style="color: #94A3B8;">Three.js によるバイナリ直接描画。比較画面で左右の回転・ズームが完全リアルタイム連動します。</span>
+    </div>
+    """, unsafe_allow_html=True)
+    
+    st.markdown("---")
+    st.header("📚 QEM アルゴリズム詳細")
+    st.markdown("""
+    <div style="font-size: 0.82rem; color: #94A3B8; line-height: 1.5; margin-bottom: 0.8rem;">
+        <b>Quadric Error Metrics (二次誤差指標)</b><br>
+        カーネギーメロン大学の M. Garland らによって提唱された、物体の輪郭・シャープなエッジを厳格に保持しながら高速にポリゴンを削減する業界標準アルゴリズムです。
+    </div>
+    """, unsafe_allow_html=True)
+    
+    st.link_button("📄 原著論文 (CMU 公式)", "https://www.cs.cmu.edu/~./garland/quadrics/quadrics.html", use_container_width=True)
+    st.link_button("🌐 Wikipedia: QEM 解説 (英語)", "https://en.wikipedia.org/wiki/Quadric_error_metric", use_container_width=True)
+    st.link_button("💻 fast-simplification (GitHub)", "https://github.com/pyvista/fast-simplification", use_container_width=True)
     
     st.markdown("---")
     st.markdown("""
-    <div style="font-size: 0.8rem; color: #64748B;">
+    <div style="font-size: 0.78rem; color: #64748B;">
         💡 <b>運用コスト</b>: 0円 (完全ローカル処理)<br>
-        ⚙️ <b>アルゴリズム</b>: QEM (Quadric Decimation)
+        ⚙️ <b>コアエンジン</b>: Garland-Heckbert QEM
     </div>
     """, unsafe_allow_html=True)
 
@@ -349,6 +985,9 @@ if orig_mesh is None:
     4. **「⚡ リメッシュ実行 (QEM)」** ボタンを押すと、形状を崩さずにメッシュを縮減します。
     5. 元のフォルダまたは指定フォルダに**保存**、あるいはブラウザから**ダウンロード**します。
     """)
+    
+    # QEMアルゴリズムの解説 & リンク
+    render_qem_explanation()
 else:
     # 元データの解析パラメータ
     orig_faces = len(orig_mesh.faces)
@@ -404,6 +1043,14 @@ else:
         </div>
         """, unsafe_allow_html=True)
 
+    with st.expander("🔍 インポートした元メッシュの3Dプレビューを確認する", expanded=False):
+        render_threejs_viewer(
+            mesh_orig=orig_mesh,
+            label_orig=f"{st.session_state.orig_filename} ({orig_faces:,} 面 | {orig_density:.3f} f/mm²)",
+            mesh_remesh=None,
+            height=460
+        )
+
     st.markdown("---")
 
     # -------------------------------------------------------------------------
@@ -419,7 +1066,29 @@ else:
         # スライダー設定 (最小値: 0.0001 または 元密度の1%, 最大値: 元密度)
         min_density = max(0.0001, orig_density * 0.005)
         max_density = orig_density
-        default_density = orig_density * 0.3  # デフォルト70%削減
+        
+        # 50〜200/mm² のクイック選択用セッションステート
+        if "custom_density_val" not in st.session_state:
+            st.session_state.custom_density_val = None
+
+        st.markdown("<div style='font-size: 0.8rem; color: #94A3B8; margin-bottom: 4px;'>🎯 推奨レンジ (50〜200 facets/mm²):</div>", unsafe_allow_html=True)
+        q_cols = st.columns(4)
+        for idx, q_val in enumerate([50.0, 100.0, 150.0, 200.0]):
+            with q_cols[idx]:
+                if orig_density >= q_val:
+                    if st.button(f"{int(q_val)}/mm²", key=f"q_btn_{int(q_val)}", use_container_width=True):
+                        st.session_state.custom_density_val = float(q_val)
+                        st.rerun()
+
+        # デフォルト値の決定
+        if st.session_state.custom_density_val is not None and min_density <= st.session_state.custom_density_val <= max_density:
+            default_density = st.session_state.custom_density_val
+        elif orig_density >= 100.0:
+            default_density = 100.0
+        elif orig_density >= 50.0:
+            default_density = 50.0
+        else:
+            default_density = orig_density * 0.3
         
         target_density = st.slider(
             "目標メッシュ密度 (facets / mm²)",
@@ -427,7 +1096,8 @@ else:
             max_value=float(max_density),
             value=float(default_density),
             step=float((max_density - min_density) / 200),
-            format="%.4f"
+            format="%.4f",
+            help="※3D比較ビューアーは50〜200 facets/mm²のポリゴン粗さの違いが最も分かりやすい実寸レンジで標準表示されます。"
         )
         
         # 目標面数・削減割合の即時シミュレーション計算
@@ -470,6 +1140,9 @@ else:
     btn_col1, btn_col2, btn_col3 = st.columns([1, 2, 1])
     with btn_col2:
         execute_click = st.button("⚡ QEMリメッシュ実行 (形状保持削減)", type="primary", use_container_width=True)
+
+    # QEMアルゴリズムの解説 & リンク
+    render_qem_explanation()
 
     # -------------------------------------------------------------------------
     # QEMリメッシュ処理の実行
@@ -548,70 +1221,19 @@ else:
             </div>
             """, unsafe_allow_html=True)
 
-        # 共通のバウンディングボックス・スケール情報を算出 (同一拡大率の基準)
-        orig_bounds = orig_mesh.bounds
-        center = (orig_bounds[0] + orig_bounds[1]) / 2.0
-        max_extent = float(np.max(orig_mesh.extents))
-        bounds_info = {
-            'center': center,
-            'max_extent': max_extent
-        }
-
-        # 3D ビューアー描画 (並列比較)
-        v_col1, v_col2 = st.columns(2)
+        # ---------------------------------------------------------------------
+        # 3D ビューアー描画 (Three.js リアルタイム連動比較)
+        # ---------------------------------------------------------------------
+        label_orig = f"元メッシュ: {orig_faces:,} 面 | {orig_density:.3f} f/mm²"
+        label_remesh = f"QEM後: {rem_faces:,} 面 | {rem_density:.3f} f/mm² (-{actual_reduction:.1f}%)"
         
-        # セッション状態での拡大率保持
-        if "sync_zoom" not in st.session_state:
-            st.session_state.sync_zoom = 1.0
-
-        with v_col1:
-            fig_orig = create_3d_mesh_fig(
-                orig_mesh,
-                f"元メッシュ ({orig_faces:,} 面 / {orig_density:.3f} f/mm²)",
-                color="#3B82F6",
-                show_wireframe=show_wireframe,
-                zoom_scale=st.session_state.sync_zoom,
-                bounds_info=bounds_info
-            )
-            st.plotly_chart(fig_orig, use_container_width=True)
-            
-        with v_col2:
-            fig_remesh = create_3d_mesh_fig(
-                remeshed_mesh,
-                f"QEMリメッシュ済 ({rem_faces:,} 面 / {rem_density:.3f} f/mm²)",
-                color="#10B981",
-                show_wireframe=show_wireframe,
-                zoom_scale=st.session_state.sync_zoom,
-                bounds_info=bounds_info
-            )
-            st.plotly_chart(fig_remesh, use_container_width=True)
-
-        # 3Dビューアー下部に同一拡大率制御用のスライダーを追加
-        st.markdown("""
-        <div style="background: rgba(30, 41, 59, 0.5); padding: 1rem 1.25rem; border-radius: 10px; border: 1px solid rgba(59, 130, 246, 0.3); margin-top: 0.5rem; margin-bottom: 1.5rem;">
-            <div style="font-weight: 600; color: #60A5FA; margin-bottom: 0.3rem;">
-                🔍 3D比較ビューアー 同一拡大率コントロール
-            </div>
-            <div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 0.5rem;">
-                左右の元データとリメッシュデータを全く同じ縮尺・視野スケールで同時にズーム比較します。
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        zoom_input = st.slider(
-            "拡大率 (Zoom Level)",
-            min_value=0.3,
-            max_value=3.5,
-            value=float(st.session_state.sync_zoom),
-            step=0.1,
-            format="%.1fx",
-            key="zoom_slider_input"
+        render_threejs_viewer(
+            mesh_orig=orig_mesh,
+            label_orig=label_orig,
+            mesh_remesh=remeshed_mesh,
+            label_remesh=label_remesh,
+            height=580
         )
-        
-        # 拡大率変更時に自動リロード
-        if zoom_input != st.session_state.sync_zoom:
-            st.session_state.sync_zoom = zoom_input
-            st.rerun()
 
         # -------------------------------------------------------------------------
         # 4. 保存 & ダウンロード機能
@@ -659,9 +1281,12 @@ else:
             st.markdown("クラウドまたはブラウザ上で直接ファイルを取得したい場合に利用します。")
             st.markdown("<br>", unsafe_allow_html=True)
             
+            # バイトデータがキャッシュされていない場合は生成
+            download_data = rem_bytes if rem_bytes else get_mesh_stl_bytes(remeshed_mesh)
+
             st.download_button(
                 label=f"⬇️ {default_output_filename} をダウンロード",
-                data=remeshed_bytes,
+                data=download_data,
                 file_name=default_output_filename,
                 mime="application/sla",
                 use_container_width=True
